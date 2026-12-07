@@ -1,0 +1,90 @@
+name: GSNE S129 R4 Windows x64 evaluation build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows-x64:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare and verify source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force logs | Out-Null
+          $archive = 'GSNE_P105_S129_R4_WINDOWS_SOURCE.zip'
+          Get-FileHash $archive -Algorithm SHA256 | Format-List | Out-File logs/source-sha256.txt
+          Expand-Archive -LiteralPath $archive -DestinationPath work
+          python work/verify_package.py work | Tee-Object logs/source-verify.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Source verification failed' }
+      - name: Fetch pinned build dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git clone --depth 1 --branch 2026.03.18 https://github.com/microsoft/vcpkg.git vcpkg-local
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg checkout failed' }
+          git -C vcpkg-local rev-parse HEAD | Out-File logs/vcpkg-commit.txt
+          & .\vcpkg-local\bootstrap-vcpkg.bat -disableMetrics
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg bootstrap failed' }
+          & .\vcpkg-local\vcpkg.exe install zlib:x64-windows-static libarchive:x64-windows-static openssl:x64-windows-static 2>&1 | Tee-Object logs/vcpkg.log
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed' }
+          Invoke-WebRequest 'https://archives.boost.io/release/1.83.0/source/boost_1_83_0.zip' -OutFile boost_1_83_0.zip
+          Get-FileHash boost_1_83_0.zip -Algorithm SHA256 | Format-List | Out-File logs/boost-sha256.txt
+          Expand-Archive -LiteralPath boost_1_83_0.zip -DestinationPath boost-src
+          if (!(Test-Path boost-src/boost_1_83_0/boost/json/src.hpp)) { throw 'Boost.JSON source missing' }
+      - name: Configure and build product
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $toolchain = "$PWD/vcpkg-local/scripts/buildsystems/vcpkg.cmake"
+          $boost = "$PWD/boost-src/boost_1_83_0"
+          cmake -S work/source/product -B build-product -G 'Visual Studio 17 2022' -A x64 "-DCMAKE_TOOLCHAIN_FILE=$toolchain" '-DVCPKG_TARGET_TRIPLET=x64-windows-static' '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>' "-DGSNE_BOOST_INCLUDE=$boost" 2>&1 | Tee-Object logs/configure-product.log
+          if ($LASTEXITCODE -ne 0) { throw 'Product configure failed' }
+          cmake --build build-product --config Release --target GSNE_S20_Prototype --parallel 2 2>&1 | Tee-Object logs/build-product.log
+          if ($LASTEXITCODE -ne 0) { throw 'Product build failed' }
+      - name: Build bundled VST3 Validator and test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake -S work/source/validator-sdk -B build-validator -G 'Visual Studio 17 2022' -A x64 -DSMTG_ENABLE_VSTGUI_SUPPORT=OFF -DSMTG_ENABLE_VST3_PLUGIN_EXAMPLES=OFF -DSMTG_ENABLE_VST3_HOSTING_EXAMPLES=OFF 2>&1 | Tee-Object logs/configure-validator.log
+          if ($LASTEXITCODE -ne 0) { throw 'Validator configure failed' }
+          cmake --build build-validator --config Release --target validator --parallel 2 2>&1 | Tee-Object logs/build-validator.log
+          if ($LASTEXITCODE -ne 0) { throw 'Validator build failed' }
+          $validator = Get-ChildItem build-validator -Filter validator.exe -Recurse | Select-Object -First 1
+          if (!$validator) { throw 'Validator executable missing' }
+          $bundle = Join-Path $PWD 'build-product/GSNE_S20_Prototype.vst3'
+          $module = Join-Path $bundle 'Contents/x86_64-win/GSNE_S20_Prototype.vst3'
+          if (!(Test-Path $module)) { throw 'VST3 x64 module missing' }
+          & $validator.FullName -selftest 2>&1 | Tee-Object logs/validator-selftest.log
+          if ($LASTEXITCODE -ne 0) { throw 'Validator selftest failed' }
+          & $validator.FullName $bundle 2>&1 | Tee-Object logs/validator-product.log
+          if ($LASTEXITCODE -ne 0) { throw 'Product validation failed' }
+          if (!(Select-String -Path logs/validator-product.log -Pattern 'Result:\s+47 tests passed, 0 tests failed')) { throw 'Expected 47/47 validation not established' }
+          Get-FileHash $module -Algorithm SHA256 | Format-List | Out-File logs/module-sha256.txt
+          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem "$vs/VC/Tools/MSVC" -Recurse -Filter dumpbin.exe | Where-Object { $_.FullName -match 'Hostx64\\x64\\dumpbin.exe$' } | Select-Object -First 1
+          if (!$dumpbin) { throw 'dumpbin missing' }
+          & $dumpbin.FullName /headers /exports /dependents $module | Out-File logs/module-pe.txt
+          if ($LASTEXITCODE -ne 0) { throw 'PE inspection failed' }
+          New-Item -ItemType Directory -Force evaluation | Out-Null
+          Copy-Item $bundle evaluation -Recurse
+          Copy-Item work/source/packages evaluation/packages -Recurse
+          Copy-Item work/source/package/integration/title_packages evaluation/fx-title-packages -Recurse
+          Copy-Item work/README_JA.md evaluation
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: GSNE-S129-R4-windows-build-logs
+          path: logs/
+          if-no-files-found: warn
+      - name: Upload evaluation bundle
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: GSNE-S129-R4-windows-x64-evaluation
+          path: evaluation/
+          if-no-files-found: error
