@@ -1,4 +1,4 @@
-name: GSNE S129 R4 Windows x64 evaluation build
+name: GSNE S129 R4 CRT1 Windows x64 evaluation build
 on:
   workflow_dispatch:
 permissions:
@@ -14,7 +14,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force logs | Out-Null
-          $archive = 'GSNE_P105_S129_R4_WINDOWS_SOURCE.zip'
+          $archive = 'GSNE_P105_S129_R4_CRT1_WINDOWS_SOURCE.zip'
           Get-FileHash $archive -Algorithm SHA256 | Format-List | Out-File logs/source-sha256.txt
           Expand-Archive -LiteralPath $archive -DestinationPath work
           python work/verify_package.py work | Tee-Object logs/source-verify.txt
@@ -28,8 +28,13 @@ jobs:
           git -C vcpkg-local rev-parse HEAD | Out-File logs/vcpkg-commit.txt
           & .\vcpkg-local\bootstrap-vcpkg.bat -disableMetrics
           if ($LASTEXITCODE -ne 0) { throw 'vcpkg bootstrap failed' }
-          & .\vcpkg-local\vcpkg.exe install zlib:x64-windows-static libarchive:x64-windows-static openssl:x64-windows-static 2>&1 | Tee-Object logs/vcpkg.log
+          & .\vcpkg-local\vcpkg.exe install zlib:x64-windows-static-release libarchive:x64-windows-static-release openssl:x64-windows-static-release "--overlay-triplets=$PWD/work/triplets" 2>&1 | Tee-Object logs/vcpkg.log
           if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed' }
+          $deps = Join-Path $PWD 'vcpkg-local/installed/x64-windows-static-release'
+          if (!(Test-Path "$deps/lib/archive.lib")) { throw 'Release archive.lib missing' }
+          $debugLibs = @(Get-ChildItem "$deps/debug/lib" -Filter *.lib -Recurse -ErrorAction SilentlyContinue)
+          if ($debugLibs.Count -ne 0) { throw 'Unexpected Debug libraries in Release-only triplet' }
+          Get-ChildItem "$deps/lib" -Filter *.lib -Recurse | Select-Object FullName,Length | Out-File logs/release-libraries.txt
           Invoke-WebRequest 'https://archives.boost.io/release/1.83.0/source/boost_1_83_0.zip' -OutFile boost_1_83_0.zip
           Get-FileHash boost_1_83_0.zip -Algorithm SHA256 | Format-List | Out-File logs/boost-sha256.txt
           Expand-Archive -LiteralPath boost_1_83_0.zip -DestinationPath boost-src
@@ -40,10 +45,17 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $toolchain = "$PWD/vcpkg-local/scripts/buildsystems/vcpkg.cmake"
           $boost = "$PWD/boost-src/boost_1_83_0"
-          cmake -S work/source/product -B build-product -G 'Visual Studio 17 2022' -A x64 "-DCMAKE_TOOLCHAIN_FILE=$toolchain" '-DVCPKG_TARGET_TRIPLET=x64-windows-static' '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>' "-DGSNE_BOOST_INCLUDE=$boost" 2>&1 | Tee-Object logs/configure-product.log
+          cmake -S work/source/product -B build-product -G 'Visual Studio 17 2022' -A x64 "-DCMAKE_TOOLCHAIN_FILE=$toolchain" '-DVCPKG_TARGET_TRIPLET=x64-windows-static-release' "-DVCPKG_OVERLAY_TRIPLETS=$PWD/work/triplets" '-DCMAKE_CONFIGURATION_TYPES=Release' '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded' '-DSMTG_USE_STATIC_CRT=ON' '-DGSNE_WINDOWS_RELEASE_CRT_CHECK=ON' "-DGSNE_RELEASE_DEPENDENCY_ROOT=$PWD/vcpkg-local/installed/x64-windows-static-release" "-DGSNE_BOOST_INCLUDE=$boost" 2>&1 | Tee-Object logs/configure-product.log
           if ($LASTEXITCODE -ne 0) { throw 'Product configure failed' }
+          $resolved = (Get-Content build-product/gsne-release-archive-Release.txt -Raw).Trim()
+          $expected = Join-Path $PWD 'vcpkg-local/installed/x64-windows-static-release/lib/archive.lib'
+          $resolved | Out-File logs/resolved-archive.txt
+          if ([IO.Path]::GetFullPath($resolved) -ne [IO.Path]::GetFullPath($expected)) { throw 'Incorrect Release libarchive resolution' }
+          Get-Content build-product/CMakeCache.txt | Out-File logs/product-cmake-cache.txt
           cmake --build build-product --config Release --target GSNE_S20_Prototype --parallel 2 2>&1 | Tee-Object logs/build-product.log
           if ($LASTEXITCODE -ne 0) { throw 'Product build failed' }
+          python work/verify_crt_link.py logs/build-product.log | Tee-Object logs/crt-link-verify.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Release CRT link evidence failed' }
       - name: Build bundled VST3 Validator and test
         shell: pwsh
         run: |
@@ -73,18 +85,18 @@ jobs:
           Copy-Item $bundle evaluation -Recurse
           Copy-Item work/source/packages evaluation/packages -Recurse
           Copy-Item work/source/package/integration/title_packages evaluation/fx-title-packages -Recurse
-          Copy-Item work/README_JA.md evaluation
+          Copy-Item work/README_CRT1_JA.md evaluation
       - name: Upload build logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: GSNE-S129-R4-windows-build-logs
+          name: GSNE-S129-R4-CRT1-windows-build-logs
           path: logs/
           if-no-files-found: warn
       - name: Upload evaluation bundle
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: GSNE-S129-R4-windows-x64-evaluation
+          name: GSNE-S129-R4-CRT1-windows-x64-evaluation
           path: evaluation/
           if-no-files-found: error
