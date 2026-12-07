@@ -1,4 +1,4 @@
-name: GSNE S129 R4 CRT1 Windows x64 evaluation build
+name: GSNE S129 R4 CRT2 Windows x64 evaluation build
 on:
   workflow_dispatch:
 permissions:
@@ -14,7 +14,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force logs | Out-Null
-          $archive = 'GSNE_P105_S129_R4_CRT1_WINDOWS_SOURCE.zip'
+          $archive = 'GSNE_P105_S129_R4_CRT2_WINDOWS_SOURCE.zip'
           Get-FileHash $archive -Algorithm SHA256 | Format-List | Out-File logs/source-sha256.txt
           Expand-Archive -LiteralPath $archive -DestinationPath work
           python work/verify_package.py work | Tee-Object logs/source-verify.txt
@@ -45,8 +45,13 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $toolchain = "$PWD/vcpkg-local/scripts/buildsystems/vcpkg.cmake"
           $boost = "$PWD/boost-src/boost_1_83_0"
-          cmake -S work/source/product -B build-product -G 'Visual Studio 17 2022' -A x64 "-DCMAKE_TOOLCHAIN_FILE=$toolchain" '-DVCPKG_TARGET_TRIPLET=x64-windows-static-release' "-DVCPKG_OVERLAY_TRIPLETS=$PWD/work/triplets" '-DCMAKE_CONFIGURATION_TYPES=Release' '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded' '-DSMTG_USE_STATIC_CRT=ON' '-DGSNE_WINDOWS_RELEASE_CRT_CHECK=ON' "-DGSNE_RELEASE_DEPENDENCY_ROOT=$PWD/vcpkg-local/installed/x64-windows-static-release" "-DGSNE_BOOST_INCLUDE=$boost" 2>&1 | Tee-Object logs/configure-product.log
-          if ($LASTEXITCODE -ne 0) { throw 'Product configure failed' }
+          cmake -S work/source/product -B build-product -G 'Visual Studio 17 2022' -A x64 "-DCMAKE_TOOLCHAIN_FILE=$toolchain" '-DVCPKG_TARGET_TRIPLET=x64-windows-static-release' "-DVCPKG_OVERLAY_TRIPLETS=$PWD/work/triplets" '-DCMAKE_CONFIGURATION_TYPES=Release' '-DCMAKE_BUILD_TYPE=Release' '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded' '-DSMTG_USE_STATIC_CRT=ON' '-DGSNE_WINDOWS_RELEASE_CRT_CHECK=ON' "-DGSNE_RELEASE_DEPENDENCY_ROOT=$PWD/vcpkg-local/installed/x64-windows-static-release" "-DGSNE_BOOST_INCLUDE=$boost" 2>&1 | Tee-Object logs/configure-product.log
+          $configureExit = $LASTEXITCODE
+          if (Test-Path build-product/CMakeCache.txt) { Get-Content build-product/CMakeCache.txt | Out-File logs/product-cmake-cache.txt }
+          if ($configureExit -ne 0) { throw 'Product configure failed' }
+          if (!(Select-String -Path logs/configure-product.log -Pattern 'GSNE CRT2 effective configurations: Release$')) { throw 'Effective Release configuration not established' }
+          $generated = @(Get-ChildItem build-product -Filter 'gsne-release-archive-*.txt' -File)
+          if ($generated.Count -ne 1 -or $generated[0].Name -ne 'gsne-release-archive-Release.txt') { throw 'Unexpected generated configuration set' }
           $resolved = (Get-Content build-product/gsne-release-archive-Release.txt -Raw).Trim()
           $expected = Join-Path $PWD 'vcpkg-local/installed/x64-windows-static-release/lib/archive.lib'
           $resolved | Out-File logs/resolved-archive.txt
@@ -85,18 +90,18 @@ jobs:
           Copy-Item $bundle evaluation -Recurse
           Copy-Item work/source/packages evaluation/packages -Recurse
           Copy-Item work/source/package/integration/title_packages evaluation/fx-title-packages -Recurse
-          Copy-Item work/README_CRT1_JA.md evaluation
+          Copy-Item work/README_CRT2_JA.md evaluation
       - name: Upload build logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: GSNE-S129-R4-CRT1-windows-build-logs
+          name: GSNE-S129-R4-CRT2-windows-build-logs
           path: logs/
           if-no-files-found: warn
       - name: Upload evaluation bundle
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: GSNE-S129-R4-CRT1-windows-x64-evaluation
+          name: GSNE-S129-R4-CRT2-windows-x64-evaluation
           path: evaluation/
           if-no-files-found: error
